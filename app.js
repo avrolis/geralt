@@ -33,7 +33,6 @@ function randomKey() {
 }
 
 const SLOTS = { morning: 'Утро', evening: 'Вечер', day: 'В течение дня' };
-const FOOD_SLOTS = { morning: 'Утро', evening: 'Вечер', snack: 'Перекус' };
 const FOODS = ['RC Gastro сухой', 'Влажный (паучи)', 'Паштет', 'Другое'];
 const BREATH_MAX = 22;
 const NO_FOOD_HOURS = 20;
@@ -151,7 +150,7 @@ const sortMeds = a => [...a].sort((x, y) => (x.order ?? 0) - (y.order ?? 0));
 
 function planFor(date) {
   const out = { morning: [], evening: [], day: [] };
-  for (const m of sortMeds(S.meds.filter(m => activeOn(m, date))))
+  for (const m of sortMeds(S.meds.filter(m => m.kind !== 'meal' && activeOn(m, date))))
     for (const s of m.slots || []) if (out[s]) out[s].push(m);
   return out;
 }
@@ -233,11 +232,22 @@ function viewToday() {
       <div class="l">${left === 0 ? 'всё дано' : 'осталось дать'} · ${c.given} из ${c.total}</div>
       <div class="bar"><i style="width:${pct}%"></i></div>
     </div>
-    <button class="stat" data-act="food" data-slot="">
+    <button class="stat" data-act="food">
       <div class="n">${c.grams} <small style="font-size:15px">г</small></div>
       <div class="l">съел за день${lm && isToday ? ` · посл. в ${hm(lm.ts)}` : ''}</div>
     </button>
   </div>`;
+
+  // еда за день
+  h += `<div class="card"><h3>Еда за день <button class="btn sm soft" data-act="food">+ Записать</button></h3>`;
+  const food = [...c.food].sort((a, b) => a.ts - b.ts);
+  h += food.length ? `<div class="rows">${food.map(e => `
+      <div class="row" data-act="edit-ev" data-id="${esc(e.id)}"><span class="t">${hm(e.ts)}</span>
+        <span class="m">${e.refused ? '<b style="color:var(--bad)">Отказался</b>' : `<b>${e.grams || 0} г</b>`} · ${esc(e.food || '')}
+          <small>${e.note ? esc(e.note) + ' · ' : ''}${esc(e.by || '')}</small></span>
+        <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
+    : '<div class="empty">Пока ничего не записано</div>';
+  h += `<div class="muted" style="margin-top:8px;font-size:14px">Итого за день: <b style="color:var(--text)">${c.grams} г</b></div></div>`;
 
   // шаги по слотам
   const now = Date.now();
@@ -272,22 +282,11 @@ function viewToday() {
   if (!plan.morning.length && !plan.evening.length && !plan.day.length)
     h += `<div class="card empty">На этот день назначений нет. Добавьте во вкладке «Лекарства».</div>`;
 
-  // еда
-  h += `<div class="card"><h3>Еда <button class="btn sm soft" data-act="food" data-slot="">+ Записать</button></h3>`;
-  const food = [...c.food].sort((a, b) => a.ts - b.ts);
-  h += food.length ? `<div class="rows">${food.map(e => `
-      <div class="row"><span class="t">${hm(e.ts)}</span>
-        <span class="m">${e.refused ? '<b style="color:var(--bad)">Отказался</b>' : `<b>${e.grams || 0} г</b>`} · ${esc(e.food || '')}
-          <small>${esc(FOOD_SLOTS[e.slot] || '')}${e.note ? ' · ' + esc(e.note) : ''} · ${esc(e.by || '')}</small></span>
-        <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
-    : '<div class="empty">Пока ничего не записано</div>';
-  h += `<div class="muted" style="margin-top:8px;font-size:14px">Итого: <b style="color:var(--text)">${c.grams} г</b></div></div>`;
-
   // дыхание
   h += `<div class="card"><h3>Дыхание в покое <button class="btn sm soft" data-act="breath">+ Записать</button></h3>
     <div class="muted" style="font-size:13.5px;margin-bottom:6px">Считать, когда спит или лежит. Норма 17–22 в минуту.</div>`;
   h += breaths.length ? `<div class="rows">${breaths.sort((a, b) => a.ts - b.ts).map(e => `
-      <div class="row"><span class="t">${hm(e.ts)}</span>
+      <div class="row" data-act="edit-ev" data-id="${esc(e.id)}"><span class="t">${hm(e.ts)}</span>
         <span class="m"><b style="${e.value > BREATH_MAX ? 'color:var(--bad)' : ''}">${e.value}</b> / мин <small>${esc(e.by || '')}</small></span>
         <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
     : '<div class="empty">Сегодня не измеряли</div>';
@@ -297,7 +296,7 @@ function viewToday() {
   const notes = c.evs.filter(e => e.type === 'note').sort((a, b) => a.ts - b.ts);
   h += `<div class="card"><h3>Заметки <button class="btn sm soft" data-act="note">+ Добавить</button></h3>`;
   h += notes.length ? `<div class="rows">${notes.map(e => `
-      <div class="row"><span class="t">${hm(e.ts)}</span>
+      <div class="row" data-act="edit-ev" data-id="${esc(e.id)}"><span class="t">${hm(e.ts)}</span>
         <span class="m">${esc(e.text)}<small>${esc(e.by || '')}</small></span>
         <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
     : '<div class="empty">Стул, рвота, настроение, что-то необычное…</div>';
@@ -368,7 +367,7 @@ function courseInfo(m) {
 
 function viewMeds() {
   const t = todayStr();
-  const meds = sortMeds(S.meds);
+  const meds = sortMeds(S.meds.filter(m => m.kind !== 'meal'));
   const cur = meds.filter(m => m.active !== false && (!m.end || m.end >= t));
   const old = meds.filter(m => !cur.includes(m));
   const card = m => `<button class="card med" data-act="edit-med" data-id="${esc(m.id)}">
@@ -427,93 +426,131 @@ function openSheet(html, onMount) {
 function closeSheet() { $('#sheet-wrap').hidden = true; $('#sheet').innerHTML = ''; }
 $('#sheet-wrap').addEventListener('click', e => { if (e.target.id === 'sheet-wrap') closeSheet(); });
 
-function guessFoodSlot() {
-  const h = new Date().getHours();
-  return h < 12 ? 'morning' : h >= 17 ? 'evening' : 'snack';
-}
-
-function foodSheet(slot) {
-  slot = slot || guessFoodSlot();
-  let food = localStorage.getItem('gk_lastfood') || FOODS[0];
-  let refused = false;
-  openSheet(`
-    <h2>Покормили Геральта</h2>
-    <div class="sub">${esc(longDate(S.date))}</div>
-    <label class="f">Когда</label>
-    <div class="chips" id="f-slot">${Object.entries(FOOD_SLOTS).map(([k, v]) => `<button class="chip ${k === slot ? 'on' : ''}" data-v="${k}">${v}</button>`).join('')}</div>
-    <label class="f">Что</label>
-    <div class="chips" id="f-food">${FOODS.map(f => `<button class="chip ${f === food ? 'on' : ''}" data-v="${esc(f)}">${esc(f)}</button>`).join('')}</div>
-    <label class="f">Сколько съел, грамм</label>
-    <div class="grams">
-      <button class="btn soft" data-d="-5">−5</button>
-      <input class="in" id="f-g" type="number" inputmode="numeric" min="0" value="" placeholder="0">
-      <button class="btn soft" data-d="5">+5</button>
-    </div>
-    <div class="chips" style="margin-top:8px">${[10, 20, 30, 40, 50, 85].map(g => `<button class="chip" data-g="${g}">${g} г</button>`).join('')}</div>
-    <label class="f">Заметка (необязательно)</label>
-    <input class="in" id="f-note" placeholder="например: ел неохотно">
-    <div class="btns">
-      <button class="btn danger" id="f-ref">Отказался есть</button>
-      <button class="btn" id="f-save">Сохранить</button>
-    </div>
-    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
-    const g = $('#f-g', s);
-    s.querySelectorAll('#f-slot .chip').forEach(b => b.onclick = () => { slot = b.dataset.v; s.querySelectorAll('#f-slot .chip').forEach(x => x.classList.toggle('on', x === b)); });
-    s.querySelectorAll('#f-food .chip').forEach(b => b.onclick = () => { food = b.dataset.v; s.querySelectorAll('#f-food .chip').forEach(x => x.classList.toggle('on', x === b)); });
-    s.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { g.value = Math.max(0, (Number(g.value) || 0) + Number(b.dataset.d)); });
-    s.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { g.value = b.dataset.g; });
-    const save = () => {
-      const grams = refused ? 0 : Math.round(Number(g.value) || 0);
-      if (!refused && grams <= 0) { toast('Укажите граммы или нажмите «Отказался есть»'); return; }
-      localStorage.setItem('gk_lastfood', food);
-      run(api.addEvent({ type: 'food', date: S.date, slot, grams, food, refused, note: $('#f-note', s).value.trim(), ts: eventTs(), by: S.name }));
-      closeSheet(); toast(refused ? 'Записано: отказался' : `Записано: ${grams} г`);
-    };
-    $('#f-save', s).onclick = save;
-    $('#f-ref', s).onclick = () => { refused = true; save(); };
-  });
-}
-
-// для прошлых дней ставим время «на тот день», для сегодня — сейчас
+// время по умолчанию: для сегодня — сейчас, для прошлого дня — текущее время на тот день
 function eventTs() {
   if (S.date === todayStr()) return Date.now();
   const d = parseYmd(S.date), n = new Date();
   d.setHours(n.getHours(), n.getMinutes());
   return d.getTime();
 }
+// "HH:MM" в выбранный день → метка времени
+function tsAt(date, hhmm) {
+  const d = parseYmd(date);
+  const [h, m] = String(hhmm || '').split(':').map(Number);
+  if (isNaN(h) || isNaN(m)) return null;
+  d.setHours(h, m, 0, 0);
+  return d.getTime();
+}
+const timeField = (id, ts) => `<label class="f">Время</label>
+    <input class="in" id="${id}" type="time" value="${hm(ts)}" style="font-size:20px;font-weight:600">`;
+const readTime = (s, id, date) => {
+  const ts = tsAt(date, $('#' + id, s).value);
+  if (ts == null) toast('Укажите время');
+  return ts;
+};
+const deleteBtn = ev => ev ? `<button class="btn danger" id="x-del">Удалить</button>` : '';
+function wireDelete(s, ev) {
+  const b = $('#x-del', s);
+  if (b) b.onclick = () => { if (confirm('Удалить запись?')) { run(api.deleteEvent(ev.id)); closeSheet(); } };
+}
+// сохранить: новая запись или правка существующей
+function saveEvent(ev, data) {
+  if (ev) { const { id, ...old } = ev; run(api.setEvent(id, { ...old, ...data, editedBy: S.name })); }
+  else run(api.addEvent({ ...data, by: S.name }));
+}
 
-function breathSheet() {
+function foodSheet(ev = null) {
+  const date = ev ? ev.date : S.date;
+  let food = ev ? ev.food : (localStorage.getItem('gk_lastfood') || FOODS[0]);
+  let refused = false;
+  const foods = FOODS.includes(food) || !food ? FOODS : [...FOODS, food];
   openSheet(`
-    <h2>Частота дыхания</h2>
-    <div class="sub">Посчитайте вдохи за 30 секунд и умножьте на 2 — или считайте целую минуту. Норма 17–22.</div>
-    <label class="f">Вдохов в минуту</label>
-    <input class="in" id="b-v" type="number" inputmode="numeric" min="1" max="120" style="font-size:24px;text-align:center;font-weight:700">
-    <div class="btns"><button class="btn" id="b-save">Сохранить</button></div>
+    <h2>${ev ? 'Изменить запись' : 'Покормили Геральта'}</h2>
+    <div class="sub">${esc(longDate(date))}${ev ? ' · записал(а) ' + esc(ev.by || '') : ''}</div>
+    ${timeField('f-time', ev ? ev.ts : eventTs())}
+    <label class="f">Что</label>
+    <div class="chips" id="f-food">${foods.map(f => `<button class="chip ${f === food ? 'on' : ''}" data-v="${esc(f)}">${esc(f)}</button>`).join('')}</div>
+    <label class="f">Сколько съел, грамм</label>
+    <div class="grams">
+      <button class="btn soft" data-d="-5">−5</button>
+      <input class="in" id="f-g" type="number" inputmode="numeric" min="0" value="${ev && !ev.refused ? esc(ev.grams || '') : ''}" placeholder="0">
+      <button class="btn soft" data-d="5">+5</button>
+    </div>
+    <div class="chips" style="margin-top:8px">${[10, 20, 30, 40, 50, 85].map(g => `<button class="chip" data-g="${g}">${g} г</button>`).join('')}</div>
+    <label class="f">Заметка (необязательно)</label>
+    <input class="in" id="f-note" value="${esc(ev?.note || '')}" placeholder="например: ел неохотно">
+    <div class="btns">
+      <button class="btn danger" id="f-ref">Отказался есть</button>
+      <button class="btn" id="f-save">Сохранить</button>
+    </div>
+    ${ev ? `<div class="btns">${deleteBtn(ev)}</div>` : ''}
     <button class="btn ghost wide" data-close>Отмена</button>`, s => {
-    const i = $('#b-v', s); i.focus();
-    $('#b-save', s).onclick = () => {
-      const v = Math.round(Number(i.value));
-      if (!v) return toast('Введите число');
-      run(api.addEvent({ type: 'breath', date: S.date, value: v, ts: eventTs(), by: S.name }));
-      closeSheet();
-      toast(v > BREATH_MAX ? `⚠️ ${v} — выше нормы!` : `Записано: ${v}`);
+    const g = $('#f-g', s);
+    s.querySelectorAll('#f-food .chip').forEach(b => b.onclick = () => { food = b.dataset.v; s.querySelectorAll('#f-food .chip').forEach(x => x.classList.toggle('on', x === b)); });
+    s.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { g.value = Math.max(0, (Number(g.value) || 0) + Number(b.dataset.d)); });
+    s.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { g.value = b.dataset.g; });
+    const save = () => {
+      const ts = readTime(s, 'f-time', date); if (ts == null) return;
+      const grams = refused ? 0 : Math.round(Number(g.value) || 0);
+      if (!refused && grams <= 0) { toast('Укажите граммы или нажмите «Отказался есть»'); return; }
+      localStorage.setItem('gk_lastfood', food);
+      saveEvent(ev, { type: 'food', date, grams, food, refused, note: $('#f-note', s).value.trim(), ts });
+      closeSheet(); toast(refused ? 'Записано: отказался' : `Записано: ${grams} г`);
     };
+    $('#f-save', s).onclick = save;
+    $('#f-ref', s).onclick = () => { refused = true; save(); };
+    wireDelete(s, ev);
   });
 }
 
-function noteSheet() {
+function breathSheet(ev = null) {
+  const date = ev ? ev.date : S.date;
+  openSheet(`
+    <h2>Частота дыхания</h2>
+    <div class="sub">Посчитайте вдохи за 30 секунд и умножьте на 2 — или считайте целую минуту. Норма 17–22.</div>
+    ${timeField('b-time', ev ? ev.ts : eventTs())}
+    <label class="f">Вдохов в минуту</label>
+    <input class="in" id="b-v" type="number" inputmode="numeric" min="1" max="120" value="${esc(ev?.value ?? '')}" style="font-size:24px;text-align:center;font-weight:700">
+    <div class="btns">${deleteBtn(ev)}<button class="btn" id="b-save">Сохранить</button></div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    const i = $('#b-v', s); if (!ev) i.focus();
+    $('#b-save', s).onclick = () => {
+      const ts = readTime(s, 'b-time', date); if (ts == null) return;
+      const v = Math.round(Number(i.value));
+      if (!v) return toast('Введите число');
+      saveEvent(ev, { type: 'breath', date, value: v, ts });
+      closeSheet();
+      toast(v > BREATH_MAX ? `⚠️ ${v} — выше нормы!` : `Записано: ${v}`);
+    };
+    wireDelete(s, ev);
+  });
+}
+
+function noteSheet(ev = null) {
+  const date = ev ? ev.date : S.date;
   openSheet(`
     <h2>Заметка</h2>
-    <textarea class="in" id="n-t" rows="4" placeholder="Что произошло?"></textarea>
-    <div class="btns"><button class="btn" id="n-save">Сохранить</button></div>
+    ${timeField('n-time', ev ? ev.ts : eventTs())}
+    <label class="f">Текст</label>
+    <textarea class="in" id="n-t" rows="4" placeholder="Что произошло?">${esc(ev?.text || '')}</textarea>
+    <div class="btns">${deleteBtn(ev)}<button class="btn" id="n-save">Сохранить</button></div>
     <button class="btn ghost wide" data-close>Отмена</button>`, s => {
-    const t = $('#n-t', s); t.focus();
+    const t = $('#n-t', s); if (!ev) t.focus();
     $('#n-save', s).onclick = () => {
+      const ts = readTime(s, 'n-time', date); if (ts == null) return;
       const v = t.value.trim(); if (!v) return;
-      run(api.addEvent({ type: 'note', date: S.date, text: v, ts: eventTs(), by: S.name }));
+      saveEvent(ev, { type: 'note', date, text: v, ts });
       closeSheet();
     };
+    wireDelete(s, ev);
   });
+}
+
+function editEvent(id) {
+  const ev = S.events.find(e => e.id === id); if (!ev) return;
+  if (ev.type === 'food') foodSheet(ev);
+  else if (ev.type === 'breath') breathSheet(ev);
+  else if (ev.type === 'note') noteSheet(ev);
 }
 
 function toggleDose(medId, slot) {
@@ -532,10 +569,17 @@ function toggleDose(medId, slot) {
   }
   openSheet(`
     <h2>${esc(m.name)}</h2>
-    <div class="sub">${SLOTS[slot]} · ${esc(m.dose || '')}</div>
-    <div class="alert info" style="margin:0">Дал(а) <b style="display:inline">${esc(d.by)}</b> в ${hm(d.ts)}</div>
+    <div class="sub">${SLOTS[slot]} · ${esc(m.dose || '')} · дал(а) ${esc(d.by)}</div>
+    ${timeField('u-time', d.ts)}
+    <div class="btns"><button class="btn" id="u-save">Сохранить время</button></div>
     <div class="btns"><button class="btn danger" id="u-undo">Отменить отметку</button></div>
     <button class="btn ghost wide" data-close>Закрыть</button>`, s => {
+    $('#u-save', s).onclick = () => {
+      const ts = readTime(s, 'u-time', d.date); if (ts == null) return;
+      const { id, ...old } = d;
+      run(api.setEvent(id, { ...old, ts, editedBy: S.name }));
+      closeSheet(); toast(`Время: ${hm(ts)}`);
+    };
     $('#u-undo', s).onclick = () => {
       run(api.deleteEvent(d.id));
       const med = medById(m.id);
@@ -644,7 +688,8 @@ document.addEventListener('click', e => {
     S.date = nd; S.followToday = nd === todayStr(); render();
   } else if (act === 'gotoday') { S.date = todayStr(); S.followToday = true; render(); }
   else if (act === 'toggle') toggleDose(a.dataset.med, a.dataset.slot);
-  else if (act === 'food') foodSheet(a.dataset.slot);
+  else if (act === 'food') foodSheet();
+  else if (act === 'edit-ev') editEvent(a.dataset.id);
   else if (act === 'breath') breathSheet();
   else if (act === 'note') noteSheet();
   else if (act === 'del-ev') { if (confirm('Удалить запись?')) run(api.deleteEvent(a.dataset.id)); }

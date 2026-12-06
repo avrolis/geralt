@@ -219,3 +219,5 @@ label.f { display: block; margin: 12px 0 4px; font-size: 13.5px; color: var(--mu
 .muted { color: var(--muted); }
 ul.tips { padding-left: 18px; margin: 6px 0; }
 ul.tips li { margin: 5px 0; }
+.rows .row[data-act] { cursor: pointer; }
+.rows .row[data-act]:active { opacity: .6; }
