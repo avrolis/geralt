@@ -404,6 +404,10 @@ function viewMore() {
     <div>Отмечаю как: <b>${esc(S.name)}</b></div>
     <div class="btns"><button class="btn soft" data-act="rename">Изменить имя</button></div>
   </div>
+  <div class="card"><h3>Семья <span class="h-right">код: <b style="color:var(--accent);font-size:18px;letter-spacing:.08em">${esc(familyCode())}</b></span></h3>
+    <div class="muted" style="font-size:13.5px">Код должен совпадать на обоих телефонах. Если отличается — данные не общие: на одном из телефонов нажмите «Подключиться по ссылке» и вставьте ссылку со второго.</div>
+    <div class="btns"><button class="btn soft" data-act="switch-hh">Подключиться по ссылке</button></div>
+  </div>
   <div class="card"><h3>Второй телефон</h3>
     ${api && api.mode === 'firebase'
       ? `<div style="font-size:14.5px">Откройте эту ссылку на втором телефоне — он подключится к тем же данным:</div>
@@ -698,12 +702,34 @@ document.addEventListener('click', e => {
   else if (act === 'new-med') medSheet(null);
   else if (act === 'rename') nameSheet();
   else if (act === 'reload') location.reload();
+  else if (act === 'switch-hh') switchSheet();
   else if (act === 'share') {
     const url = `${location.origin}${location.pathname}#join=${S.hh}`;
     if (navigator.share) navigator.share({ title: 'Геральт — лекарства', text: 'Открой, чтобы вместе отмечать таблетки Геральта', url }).catch(() => {});
     else navigator.clipboard.writeText(url).then(() => toast('Ссылка скопирована'));
   }
 });
+
+const familyCode = () => (S.hh || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase();
+const keyFrom = v => (String(v).trim().match(/join=([A-Za-z0-9_-]{16,})/) || String(v).trim().match(/^([A-Za-z0-9_-]{16,})$/) || [])[1];
+
+function switchSheet() {
+  openSheet(`
+    <h2>Подключиться к другой семье</h2>
+    <div class="sub">Вставьте ссылку из «Ещё → Поделиться ссылкой» со второго телефона. Записи этого телефона, которых нет на втором, останутся в старой семье и видны не будут.</div>
+    <input class="in" id="sw-key" placeholder="https://avrolis.github.io/geralt/#join=…">
+    <div class="btns"><button class="btn" id="sw-go">Подключиться</button></div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    $('#sw-key', s).focus();
+    $('#sw-go', s).onclick = () => {
+      const k = keyFrom($('#sw-key', s).value);
+      if (!k) return toast('Не похоже на ссылку или код');
+      if (k === S.hh) return toast('Этот телефон уже в этой семье');
+      localStorage.setItem('gk_hh', k);
+      location.replace(location.pathname);
+    };
+  });
+}
 
 /* ---------- первый запуск ---------- */
 function showSetup(joinKey) {
@@ -744,7 +770,7 @@ function showSetup(joinKey) {
     $('#s-code').onclick = () => { $('#s-codebox').hidden = false; $('#s-key').focus(); };
     $('#s-join2').onclick = () => {
       const v = $('#s-key').value.trim();
-      const k = (v.match(/join=([A-Za-z0-9_-]{16,})/) || v.match(/^([A-Za-z0-9_-]{16,})$/) || [])[1];
+      const k = keyFrom(v);
       if (!k) return toast('Не похоже на ссылку или код');
       finish(k, false);
     };

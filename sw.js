@@ -1,5 +1,5 @@
 // Кэш приложения, чтобы оно открывалось и без интернета.
-const CACHE = 'geralt-v3';
+const CACHE = 'geralt-v4';
 const SHELL = ['./', './index.html', './app.js', './styles.css', './firebase-config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
