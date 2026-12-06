@@ -34,7 +34,7 @@ function randomKey() {
 
 const SLOTS = { morning: 'Утро', evening: 'Вечер', day: 'В течение дня' };
 const FOODS = ['RC Gastro сухой', 'Влажный (паучи)', 'Паштет', 'Другое'];
-const BREATH_MAX = 22;
+const BREATH_MAX = 30;
 const NO_FOOD_HOURS = 20;
 
 /* ---------- назначения по умолчанию (из листка на холодильнике) ---------- */
@@ -221,7 +221,7 @@ function viewToday() {
   }
   const breaths = c.evs.filter(e => e.type === 'breath');
   if (breaths.some(e => e.value > BREATH_MAX))
-    h += `<div class="alert bad"><b>Дыхание выше ${BREATH_MAX} в минуту</b>Врач: если в покое больше ${BREATH_MAX} — подойти в клинику. При одышке — срочно.</div>`;
+    h += `<div class="alert bad"><b>Дыхание выше ${BREATH_MAX} в минуту</b>Если в покое больше ${BREATH_MAX} — подойти в клинику. При одышке — срочно.</div>`;
 
   // сводка
   const pct = c.total ? Math.round(c.given / c.total * 100) : 100;
@@ -284,7 +284,7 @@ function viewToday() {
 
   // дыхание
   h += `<div class="card"><h3>Дыхание в покое <button class="btn sm soft" data-act="breath">+ Записать</button></h3>
-    <div class="muted" style="font-size:13.5px;margin-bottom:6px">Считать, когда спит или лежит. Норма 17–22 в минуту.</div>`;
+    <div class="muted" style="font-size:13.5px;margin-bottom:6px">Считать, когда спит или лежит. Норма 17–${BREATH_MAX} в минуту.</div>`;
   h += breaths.length ? `<div class="rows">${breaths.sort((a, b) => a.ts - b.ts).map(e => `
       <div class="row" data-act="edit-ev" data-id="${esc(e.id)}"><span class="t">${hm(e.ts)}</span>
         <span class="m"><b style="${e.value > BREATH_MAX ? 'color:var(--bad)' : ''}">${e.value}</b> / мин <small>${esc(e.by || '')}</small></span>
@@ -507,7 +507,7 @@ function breathSheet(ev = null) {
   const date = ev ? ev.date : S.date;
   openSheet(`
     <h2>Частота дыхания</h2>
-    <div class="sub">Посчитайте вдохи за 30 секунд и умножьте на 2 — или считайте целую минуту. Норма 17–22.</div>
+    <div class="sub">Посчитайте вдохи за 30 секунд и умножьте на 2 — или считайте целую минуту. Норма 17–${BREATH_MAX}.</div>
     ${timeField('b-time', ev ? ev.ts : eventTs())}
     <label class="f">Вдохов в минуту</label>
     <input class="in" id="b-v" type="number" inputmode="numeric" min="1" max="120" value="${esc(ev?.value ?? '')}" style="font-size:24px;text-align:center;font-weight:700">
