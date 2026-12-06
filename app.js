@@ -87,6 +87,7 @@ async function firebaseBackend(cfg, hh) {
   const root = `households/${hh}`;
   const medsCol = F.collection(db, root, 'meds');
   const evCol = F.collection(db, root, 'events');
+  const remCol = F.collection(db, root, 'reminders');
   const list = s => s.docs.map(d => ({ id: d.id, ...d.data() }));
   return {
     mode: 'firebase',
@@ -97,6 +98,8 @@ async function firebaseBackend(cfg, hh) {
     deleteEvent: id => F.deleteDoc(F.doc(evCol, id)),
     saveMed: m => { const { id, ...rest } = m; return F.setDoc(F.doc(medsCol, id), clean(rest)); },
     deleteMed: id => F.deleteDoc(F.doc(medsCol, id)),
+    watchReminders: (cb, err) => F.onSnapshot(remCol, { includeMetadataChanges: true }, s => cb(list(s), s.metadata), err),
+    saveReminder: r => { const { id, ...rest } = r; return F.setDoc(F.doc(remCol, id), clean(rest)); },
     adjustStock: (id, delta) => F.updateDoc(F.doc(medsCol, id), { stock: F.increment(delta) }),
   };
 }
@@ -121,13 +124,16 @@ function localBackend(hh) {
     deleteEvent: id => { delete st.events[id]; return save(); },
     saveMed: m => { const { id, ...rest } = m; st.meds[id] = clean(rest); return save(); },
     deleteMed: id => { delete st.meds[id]; return save(); },
+    watchReminders: cb => sub(() => cb(Object.entries(st.reminders || {}).map(([id, v]) => ({ id, ...v })), meta)),
+    saveReminder: r => { const { id, ...rest } = r; (st.reminders ||= {})[id] = clean(rest); return save(); },
     adjustStock: (id, delta) => { if (st.meds[id] && typeof st.meds[id].stock === 'number') st.meds[id].stock += delta; return save(); },
   };
 }
 
 /* ---------- состояние ---------- */
 const S = {
-  meds: [], events: [], medsLoaded: false, eventsLoaded: false,
+  meds: [], events: [], reminders: [], medsLoaded: false, eventsLoaded: false,
+  calMonth: todayStr().slice(0, 7),
   date: todayStr(), followToday: true, tab: 'today',
   name: localStorage.getItem('gk_name') || '',
   hh: localStorage.getItem('gk_hh') || '',
@@ -193,7 +199,7 @@ function render() {
   renderDatebar();
   const v = $('#view');
   if (!S.medsLoaded || !S.eventsLoaded) { v.innerHTML = '<div class="loading">Загрузка…</div>'; return; }
-  v.innerHTML = { today: viewToday, history: viewHistory, meds: viewMeds, more: viewMore }[S.tab]();
+  v.innerHTML = { today: viewToday, calendar: viewCalendar, meds: viewMeds, more: viewMore }[S.tab]();
 }
 
 function renderDatebar() {
@@ -202,9 +208,9 @@ function renderDatebar() {
   const isToday = S.date === todayStr();
   b.innerHTML = `
     <button data-act="day" data-n="-1" aria-label="Предыдущий день">‹</button>
-    <div class="d">${isToday ? 'Сегодня, ' : ''}${esc(longDate(S.date))}</div>
+    <button class="d" data-act="open-cal">📅 ${isToday ? 'Сегодня, ' : ''}${esc(longDate(S.date))}</button>
     ${isToday ? '' : '<button class="today-btn" data-act="gotoday">Сегодня</button>'}
-    <button data-act="day" data-n="1" aria-label="Следующий день" ${isToday ? 'disabled style="opacity:.3"' : ''}>›</button>`;
+    <button data-act="day" data-n="1" aria-label="Следующий день">›</button>`;
 }
 
 function viewToday() {
@@ -214,6 +220,8 @@ function viewToday() {
   let h = '';
 
   // предупреждения
+  if (isToday) h += reminderAlerts();
+  if (date > todayStr()) h += `<div class="alert warn"><b>Этот день ещё не наступил</b>Здесь видно, что будет назначено.</div>`;
   const lm = lastMeal();
   if (isToday && lm && Date.now() - lm.ts > NO_FOOD_HOURS * 3600e3) {
     const hrs = Math.floor((Date.now() - lm.ts) / 3600e3);
@@ -419,6 +427,180 @@ function viewMore() {
   <div class="card"><h3>Обновление</h3>
     <div class="btns"><button class="btn soft" data-act="reload">Перезагрузить приложение</button></div>
   </div>`;
+}
+
+/* ---------- календарь и напоминания ---------- */
+const DEFAULT_REMINDERS = [
+  { id: 'vet-repeat', date: '2026-12-19', time: '', title: 'Повторный приём у Бичёва А.М.',
+    note: 'Через 2 недели после операции 05.12 — заранее записаться. СитиВет, Николая Рубцова 5, тел. 223-44-13.' },
+];
+const MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+const liveReminders = () => S.reminders.filter(r => !r.deleted);
+const realEnd = m => m.end && m.end < '2099';
+const medsReal = () => S.meds.filter(m => m.kind !== 'meal' && m.active !== false);
+
+function inDays(d) {
+  const n = daysBetween(todayStr(), d);
+  return n === 0 ? 'сегодня' : n === 1 ? 'завтра' : n === -1 ? 'вчера' : n > 0 ? `через ${n} дн.` : `${-n} дн. назад`;
+}
+
+// что происходит в конкретный день
+function dayMarks(d) {
+  return {
+    ends: medsReal().filter(m => realEnd(m) && m.end === d),
+    starts: medsReal().filter(m => m.start === d),
+    rems: liveReminders().filter(r => r.date === d).sort((a, b) => (a.time || '').localeCompare(b.time || '')),
+    treat: medsReal().some(m => activeOn(m, d)),
+  };
+}
+
+function firstEventDate() {
+  let f = null;
+  for (const e of S.events) if (!f || e.date < f) f = e.date;
+  return f;
+}
+
+// список ближайших событий начиная с сегодня
+function upcoming(limit = 12) {
+  const t = todayStr(), out = [];
+  for (const r of liveReminders()) if (r.date >= t && !r.done) out.push({ date: r.date, kind: 'rem', r, text: r.title, time: r.time });
+  const ends = {}, starts = {};
+  for (const m of medsReal()) {
+    if (realEnd(m) && m.end >= t) (ends[m.end] ||= []).push(m.name);
+    if (m.start > t) (starts[m.start] ||= []).push(m.name);
+  }
+  for (const [d, n] of Object.entries(ends)) out.push({ date: d, kind: 'end', text: `Последний день: ${n.join(', ')}` });
+  for (const [d, n] of Object.entries(starts)) out.push({ date: d, kind: 'start', text: `Начало: ${n.join(', ')}` });
+  return out.sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || '')).slice(0, limit);
+}
+
+function viewCalendar() {
+  const [y, mo] = S.calMonth.split('-').map(Number);
+  const startDow = (new Date(y, mo - 1, 1).getDay() + 6) % 7;
+  const daysIn = new Date(y, mo, 0).getDate();
+  const t = todayStr(), fe = firstEventDate();
+  let h = `<div class="card cal">
+    <div class="cal-head">
+      <button data-act="cal-month" data-n="-1" aria-label="Предыдущий месяц">‹</button>
+      <b>${MONTHS[mo - 1]} ${y}</b>
+      <button data-act="cal-month" data-n="1" aria-label="Следующий месяц">›</button>
+    </div>
+    <div class="cal-grid">${WD.map(w => `<span class="wd">${w}</span>`).join('')}`;
+  for (let i = 0; i < startDow; i++) h += '<span></span>';
+  for (let day = 1; day <= daysIn; day++) {
+    const d = `${y}-${pad(mo)}-${pad(day)}`;
+    const mk = dayMarks(d);
+    let dot = '';
+    if (d <= t && fe && d >= fe) {
+      const c = countDay(d);
+      if (c.total && !(d === t && !c.given)) dot = `<i class="${c.given === c.total ? 'ok' : c.given ? 'part' : 'none'}"></i>`;
+    }
+    const cls = ['cal-day', mk.treat ? 'treat' : '', d === t ? 'today' : '', d === S.date ? 'sel' : ''].join(' ');
+    h += `<button class="${cls}" data-act="cal-day" data-d="${d}">
+      <span class="num">${day}</span>
+      <span class="dots">${dot}${mk.ends.length ? '<i class="end"></i>' : ''}${mk.rems.length ? '<i class="rem"></i>' : ''}</span>
+    </button>`;
+  }
+  h += `</div>
+    <div class="legend">
+      <span><i class="ok"></i>всё дано</span><span><i class="part"></i>не всё</span>
+      <span><i class="end"></i>конец курса</span><span><i class="rem"></i>напоминание</span>
+      <span><b class="treat-sw"></b>идёт лечение</span>
+    </div>
+  </div>`;
+
+  const up = upcoming();
+  h += `<div class="card"><h3>Ближайшее <button class="btn sm soft" data-act="new-rem">+ Напоминание</button></h3>`;
+  h += up.length ? `<div class="rows">${up.map(u => `
+    <div class="row" ${u.kind === 'rem' ? `data-act="edit-rem" data-id="${esc(u.r.id)}"` : `data-act="cal-day" data-d="${u.date}"`}>
+      <span class="t" style="width:52px"><b style="color:var(--text)">${dm(u.date)}</b><br><small>${esc(parseYmd(u.date).toLocaleDateString('ru-RU', { weekday: 'short' }))}</small></span>
+      <span class="m"><span class="ev-ic ${u.kind}"></span>${esc(u.text)}${u.time ? ` · ${esc(u.time)}` : ''}
+        <small>${inDays(u.date)}${u.kind === 'rem' && u.r.note ? ' · ' + esc(u.r.note) : ''}</small></span>
+    </div>`).join('')}</div>`
+    : '<div class="empty">Ничего не запланировано</div>';
+  h += `</div>`;
+
+  h += viewHistory();
+  return h;
+}
+
+function calDaySheet(d) {
+  const mk = dayMarks(d), t = todayStr();
+  const plan = planFor(d), evs = eventsOn(d);
+  let body = '';
+  if (mk.rems.length) body += `<div class="rows">${mk.rems.map(r => `
+    <div class="row" data-act="edit-rem" data-id="${esc(r.id)}">${r.time ? `<span class="t">${esc(r.time)}</span>` : ''}
+      <span class="m"><span class="ev-ic rem"></span><b style="${r.done ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(r.title)}</b>${r.note ? `<small>${esc(r.note)}</small>` : ''}</span></div>`).join('')}</div>`;
+  if (mk.ends.length) body += `<div class="alert info" style="margin:8px 0"><span class="ev-ic end"></span>Последний день приёма: <b style="display:inline">${mk.ends.map(m => esc(m.name)).join(', ')}</b></div>`;
+  if (mk.starts.length) body += `<div class="alert info" style="margin:8px 0">Начинаем: <b style="display:inline">${mk.starts.map(m => esc(m.name)).join(', ')}</b></div>`;
+  const slots = Object.keys(plan).filter(s => plan[s].length);
+  if (slots.length) {
+    body += `<label class="f">Лекарства</label><div class="card" style="margin:0">` + slots.map(s => `
+      <div style="margin:4px 0"><b>${SLOTS[s]}:</b> ${plan[s].map(m => {
+        const done = d <= t && doneInfo(m, s, evs);
+        return `<span style="${done ? 'color:var(--ok)' : ''}">${done ? '✓ ' : ''}${esc(m.name)}${m.dose ? ' ' + esc(m.dose) : ''}</span>`;
+      }).join(', ')}</div>`).join('') + `</div>`;
+  } else body += `<div class="empty" style="margin-top:8px">Лекарств в этот день нет</div>`;
+  if (d <= t) {
+    const c = countDay(d);
+    body += `<div class="muted" style="margin-top:8px;font-size:14px">Еда: <b style="color:var(--text)">${c.grams} г</b>${c.total ? ` · дано ${c.given} из ${c.total}` : ''}</div>`;
+  }
+  openSheet(`
+    <h2>${esc(longDate(d))}</h2>
+    <div class="sub">${inDays(d)}</div>
+    ${body}
+    <div class="btns">
+      <button class="btn soft" data-act="new-rem" data-d="${d}">+ Напоминание</button>
+      <button class="btn" data-act="openday" data-d="${d}">Открыть день</button>
+    </div>
+    <button class="btn ghost wide" data-close>Закрыть</button>`);
+}
+
+function reminderSheet(id, date) {
+  const r = id ? S.reminders.find(x => x.id === id) : null;
+  const d = r ? r.date : (date || todayStr());
+  openSheet(`
+    <h2>${r ? 'Напоминание' : 'Новое напоминание'}</h2>
+    <label class="f">Что сделать</label>
+    <input class="in" id="r-title" value="${esc(r?.title || '')}" placeholder="например: записаться к врачу">
+    <div class="grid2">
+      <div><label class="f">Дата</label><input class="in" id="r-date" type="date" value="${esc(d)}"></div>
+      <div><label class="f">Время (необяз.)</label><input class="in" id="r-time" type="time" value="${esc(r?.time || '')}"></div>
+    </div>
+    <label class="f">Подробности</label>
+    <textarea class="in" id="r-note" rows="3" placeholder="адрес, телефон, что взять с собой">${esc(r?.note || '')}</textarea>
+    ${r ? `<label style="display:flex;gap:10px;align-items:center;margin-top:12px;font-weight:600"><input type="checkbox" id="r-done" ${r.done ? 'checked' : ''} style="width:22px;height:22px"> Сделано</label>` : ''}
+    <div class="btns">${r ? '<button class="btn danger" id="r-del">Удалить</button>' : ''}<button class="btn" id="r-save">Сохранить</button></div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    if (!r) $('#r-title', s).focus();
+    $('#r-save', s).onclick = () => {
+      const title = $('#r-title', s).value.trim();
+      const date = $('#r-date', s).value;
+      if (!title) return toast('Напишите, что сделать');
+      if (!date) return toast('Укажите дату');
+      const data = { ...(r || {}), id: r ? r.id : 'r' + Date.now().toString(36), title, date,
+        time: $('#r-time', s).value, note: $('#r-note', s).value.trim(),
+        done: r ? $('#r-done', s).checked : false, by: r?.by || S.name, deleted: false };
+      run(api.saveReminder(data)); closeSheet(); toast('Сохранено');
+    };
+    const del = $('#r-del', s);
+    if (del) del.onclick = () => {
+      if (!confirm(`Удалить «${r.title}»?`)) return;
+      run(api.saveReminder({ ...r, deleted: true })); closeSheet();
+    };
+  });
+}
+
+// напоминания на ближайшие дни — на главном экране
+function reminderAlerts() {
+  const t = todayStr();
+  let h = '';
+  for (const r of liveReminders().filter(r => !r.done && r.date >= t && daysBetween(t, r.date) <= 3).sort((a, b) => a.date.localeCompare(b.date)))
+    h += `<div class="alert info" data-act="edit-rem" data-id="${esc(r.id)}" style="cursor:pointer"><b>📅 ${inDays(r.date)[0].toUpperCase() + inDays(r.date).slice(1)}${r.date !== t ? ` (${dm(r.date)})` : ''}${r.time ? ' в ' + esc(r.time) : ''}: ${esc(r.title)}</b>${r.note ? esc(r.note) : ''}</div>`;
+  const ending = medsReal().filter(m => m.end === t);
+  if (ending.length) h += `<div class="alert info"><b>Сегодня последний день приёма</b>${ending.map(m => esc(m.name)).join(', ')}</div>`;
+  return h;
 }
 
 /* ---------- шторки (формы) ---------- */
@@ -688,16 +870,22 @@ document.addEventListener('click', e => {
   const { act } = a.dataset;
   if (act === 'day') {
     const nd = addDays(S.date, Number(a.dataset.n));
-    if (nd > todayStr()) return;
+    if (daysBetween(todayStr(), nd) > 400) return;
     S.date = nd; S.followToday = nd === todayStr(); render();
   } else if (act === 'gotoday') { S.date = todayStr(); S.followToday = true; render(); }
+  else if (['toggle', 'food', 'breath', 'note'].includes(act) && S.date > todayStr()) toast('Этот день ещё не наступил');
   else if (act === 'toggle') toggleDose(a.dataset.med, a.dataset.slot);
   else if (act === 'food') foodSheet();
+  else if (act === 'open-cal') { S.calMonth = S.date.slice(0, 7); S.tab = 'calendar'; render(); scrollTo(0, 0); }
+  else if (act === 'cal-month') { const [y, m] = S.calMonth.split('-').map(Number); const d = new Date(y, m - 1 + Number(a.dataset.n), 1); S.calMonth = ymd(d).slice(0, 7); render(); }
+  else if (act === 'cal-day') calDaySheet(a.dataset.d);
+  else if (act === 'new-rem') reminderSheet(null, a.dataset.d);
+  else if (act === 'edit-rem') reminderSheet(a.dataset.id);
   else if (act === 'edit-ev') editEvent(a.dataset.id);
   else if (act === 'breath') breathSheet();
   else if (act === 'note') noteSheet();
   else if (act === 'del-ev') { if (confirm('Удалить запись?')) run(api.deleteEvent(a.dataset.id)); }
-  else if (act === 'openday') { S.date = a.dataset.d; S.followToday = S.date === todayStr(); S.tab = 'today'; render(); scrollTo(0, 0); }
+  else if (act === 'openday') { closeSheet(); S.date = a.dataset.d; S.followToday = S.date === todayStr(); S.tab = 'today'; render(); scrollTo(0, 0); }
   else if (act === 'edit-med') medSheet(a.dataset.id);
   else if (act === 'new-med') medSheet(null);
   else if (act === 'rename') nameSheet();
@@ -800,6 +988,15 @@ async function start(seed) {
   const onErr = e => { console.error(e); S.sync = { cls: 'err', text: 'ошибка: ' + (e.code || e.message) }; render(); };
   api.watchMeds((list, meta) => { S.meds = list; S.medsLoaded = true; mMeta = meta || {}; updSync(); render(); }, onErr);
   api.watchEvents(addDays(todayStr(), -60), (list, meta) => { S.events = list; S.eventsLoaded = true; eMeta = meta || {}; updSync(); render(); }, onErr);
+  let remSeeded = false;
+  api.watchReminders((list, meta) => {
+    S.reminders = list; render();
+    if (!remSeeded && !(meta && meta.fromCache)) {
+      remSeeded = true;
+      for (const r of DEFAULT_REMINDERS)
+        if (!list.some(x => x.id === r.id)) run(api.saveReminder({ ...r, done: false, deleted: false, by: '' }));
+    }
+  }, onErr);
   setInterval(() => { if ($('#sheet-wrap').hidden) render(); }, 30000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#sheet-wrap').hidden) render(); });
 }
