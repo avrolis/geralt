@@ -1,0 +1,745 @@
+import { firebaseConfig } from './firebase-config.js';
+
+/* ---------- утилиты ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseYmd = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const daysBetween = (a, b) => Math.round((parseYmd(b) - parseYmd(a)) / 86400000);
+const hm = ts => { const d = new Date(ts); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const todayStr = () => ymd(new Date());
+const dm = s => { const d = parseYmd(s); return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}`; };
+const longDate = s => parseYmd(s).toLocaleDateString('ru-RU', { weekday: 'short', day: 'numeric', month: 'long' });
+const clean = o => JSON.parse(JSON.stringify(o));
+const fmtNum = n => {
+  if (n == null || isNaN(n)) return '';
+  const r = Math.round(n * 100) / 100;
+  return String(r).replace('.', ',');
+};
+// "1/6", "0,5", "2" → число
+function parseAmount(v) {
+  v = String(v ?? '').trim().replace(',', '.');
+  if (!v) return null;
+  const f = v.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+  if (f) return Number(f[1]) / Number(f[2]);
+  const n = Number(v);
+  return isNaN(n) ? null : n;
+}
+function randomKey() {
+  const b = crypto.getRandomValues(new Uint8Array(18));
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+const SLOTS = { morning: 'Утро', evening: 'Вечер', day: 'В течение дня' };
+const FOOD_SLOTS = { morning: 'Утро', evening: 'Вечер', snack: 'Перекус' };
+const FOODS = ['RC Gastro сухой', 'Влажный (паучи)', 'Паштет', 'Другое'];
+const BREATH_MAX = 22;
+const NO_FOOD_HOURS = 20;
+
+/* ---------- назначения по умолчанию (из листка на холодильнике) ---------- */
+const DEFAULT_MEDS = [
+  { id: 'nefopam', name: 'Нефопам', detail: 'обезболивающее, 30 мг', dose: '1/6 таб', amount: 1 / 6, unit: 'таб',
+    slots: ['morning', 'evening'], order: 10, start: '2026-12-06', end: '2026-12-11',
+    note: 'Через 1 час — Квамател', waitAfterMin: 60, stock: null },
+  { id: 'kvamatel', name: 'Квамател', detail: '20 мг', dose: '1/4 таб', amount: 0.25, unit: 'таб',
+    slots: ['morning', 'evening'], order: 20, start: '2026-12-06', end: '2026-12-11',
+    note: 'За 20 минут до еды', waitAfterMin: 20, stock: null },
+  { id: 'meal', kind: 'meal', name: 'Кормление', detail: 'Royal Canin Gastrointestinal / влажные Gastro', dose: '',
+    slots: ['morning', 'evening'], order: 30, start: '2026-12-05', end: '2099-12-31',
+    note: 'Нажмите, чтобы записать сколько съел' },
+  { id: 'actiflora', name: 'Актифлора', detail: 'пробиотик', dose: '1 пакетик', amount: 1, unit: 'пак',
+    slots: ['morning'], order: 35, start: '2026-12-05', end: '2026-12-15',
+    note: 'Смешать с едой, 1 раз в день', stock: null },
+  { id: 'duspatalin', name: 'Дюспаталин Дуо', detail: '135 мг', dose: '1/3 таб', amount: 1 / 3, unit: 'таб',
+    slots: ['morning', 'evening'], order: 40, start: '2026-12-06', end: '2026-12-11',
+    note: 'Строго после еды', stock: null },
+  { id: 'mouth', name: 'Обработка рта', detail: 'Мирамистин или Регинокс гель', dose: '', amount: null, unit: '',
+    slots: ['morning', 'evening'], order: 50, start: '2026-12-06', end: '2026-12-20', note: '' },
+  { id: 'uspokoin', name: 'Экспресс Успокоин', detail: 'вместо Габитабса', dose: 'по весу', amount: null, unit: 'таб',
+    slots: ['day'], order: 60, start: '2026-12-06', end: '2026-12-11',
+    note: '1 раз в день, доза по весу (5,84 кг) — по инструкции', stock: null },
+  { id: 'ringer', name: 'Рингер', detail: 'подкожно', dose: '60 мл', amount: 60, unit: 'мл',
+    slots: ['evening'], order: 70, start: '2026-12-06', end: '2026-12-11', note: 'Вечером', stock: null },
+];
+
+/* ---------- хранилище: Firebase ---------- */
+async function firebaseBackend(cfg, hh) {
+  const V = '10.14.1';
+  const base = `https://www.gstatic.com/firebasejs/${V}`;
+  const [{ initializeApp }, A, F] = await Promise.all([
+    import(`${base}/firebase-app.js`),
+    import(`${base}/firebase-auth.js`),
+    import(`${base}/firebase-firestore.js`),
+  ]);
+  const app = initializeApp(cfg);
+  const auth = A.getAuth(app);
+  await new Promise((resolve, reject) => {
+    const off = A.onAuthStateChanged(auth, user => {
+      if (user) { off(); resolve(); }
+      else A.signInAnonymously(auth).catch(e => { off(); reject(e); });
+    });
+  });
+  let db;
+  try {
+    db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+  } catch { db = F.getFirestore(app); }
+  const root = `households/${hh}`;
+  const medsCol = F.collection(db, root, 'meds');
+  const evCol = F.collection(db, root, 'events');
+  const list = s => s.docs.map(d => ({ id: d.id, ...d.data() }));
+  return {
+    mode: 'firebase',
+    watchMeds: (cb, err) => F.onSnapshot(medsCol, { includeMetadataChanges: true }, s => cb(list(s), s.metadata), err),
+    watchEvents: (from, cb, err) => F.onSnapshot(F.query(evCol, F.where('date', '>=', from)), { includeMetadataChanges: true }, s => cb(list(s), s.metadata), err),
+    setEvent: (id, data) => F.setDoc(F.doc(evCol, id), clean(data)),
+    addEvent: data => F.addDoc(evCol, clean(data)),
+    deleteEvent: id => F.deleteDoc(F.doc(evCol, id)),
+    saveMed: m => { const { id, ...rest } = m; return F.setDoc(F.doc(medsCol, id), clean(rest)); },
+    deleteMed: id => F.deleteDoc(F.doc(medsCol, id)),
+    adjustStock: (id, delta) => F.updateDoc(F.doc(medsCol, id), { stock: F.increment(delta) }),
+  };
+}
+
+/* ---------- хранилище: локальное (если Firebase ещё не настроен) ---------- */
+function localBackend(hh) {
+  const K = `gk_local_${hh}`;
+  const load = () => { try { return JSON.parse(localStorage.getItem(K)) || { meds: {}, events: {} }; } catch { return { meds: {}, events: {} }; } };
+  let st = load();
+  const subs = new Set();
+  const meta = { hasPendingWrites: false, fromCache: false };
+  const emit = () => subs.forEach(f => f());
+  const save = () => { localStorage.setItem(K, JSON.stringify(st)); emit(); return Promise.resolve(); };
+  addEventListener('storage', e => { if (e.key === K) { st = load(); emit(); } });
+  const sub = f => { subs.add(f); f(); return () => subs.delete(f); };
+  return {
+    mode: 'local',
+    watchMeds: cb => sub(() => cb(Object.entries(st.meds).map(([id, v]) => ({ id, ...v })), meta)),
+    watchEvents: (from, cb) => sub(() => cb(Object.entries(st.events).map(([id, v]) => ({ id, ...v })).filter(e => e.date >= from), meta)),
+    setEvent: (id, d) => { st.events[id] = clean(d); return save(); },
+    addEvent: d => { st.events['e' + Date.now() + Math.random().toString(36).slice(2, 6)] = clean(d); return save(); },
+    deleteEvent: id => { delete st.events[id]; return save(); },
+    saveMed: m => { const { id, ...rest } = m; st.meds[id] = clean(rest); return save(); },
+    deleteMed: id => { delete st.meds[id]; return save(); },
+    adjustStock: (id, delta) => { if (st.meds[id] && typeof st.meds[id].stock === 'number') st.meds[id].stock += delta; return save(); },
+  };
+}
+
+/* ---------- состояние ---------- */
+const S = {
+  meds: [], events: [], medsLoaded: false, eventsLoaded: false,
+  date: todayStr(), followToday: true, tab: 'today',
+  name: localStorage.getItem('gk_name') || '',
+  hh: localStorage.getItem('gk_hh') || '',
+  sync: { cls: '', text: 'загрузка…' },
+};
+let api = null;
+
+const run = p => Promise.resolve(p).catch(e => { console.error(e); toast('Ошибка: ' + (e.code || e.message)); });
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), 2600);
+}
+
+/* ---------- модель ---------- */
+const medById = id => S.meds.find(m => m.id === id);
+const activeOn = (m, d) => m.active !== false && (!m.start || m.start <= d) && (!m.end || d <= m.end);
+const sortMeds = a => [...a].sort((x, y) => (x.order ?? 0) - (y.order ?? 0));
+
+function planFor(date) {
+  const out = { morning: [], evening: [], day: [] };
+  for (const m of sortMeds(S.meds.filter(m => activeOn(m, date))))
+    for (const s of m.slots || []) if (out[s]) out[s].push(m);
+  return out;
+}
+const eventsOn = date => S.events.filter(e => e.date === date);
+const doseId = (date, medId, slot) => `d_${date}_${medId}_${slot}`;
+
+function doneInfo(m, slot, evs) {
+  if (m.kind === 'meal') {
+    const f = evs.filter(e => e.type === 'food' && e.slot === slot).sort((a, b) => a.ts - b.ts);
+    if (!f.length) return null;
+    const grams = f.reduce((s, e) => s + (e.grams || 0), 0);
+    return { ts: f[f.length - 1].ts, by: f[f.length - 1].by, grams, refused: f.every(e => e.refused) };
+  }
+  return evs.find(e => e.type === 'dose' && e.medId === m.id && e.slot === slot) || null;
+}
+
+function countDay(date) {
+  const plan = planFor(date), evs = eventsOn(date);
+  let total = 0, given = 0; const left = [];
+  for (const slot of Object.keys(plan)) for (const m of plan[slot]) {
+    if (m.kind === 'meal') continue;
+    total++;
+    if (doneInfo(m, slot, evs)) given++; else left.push({ m, slot });
+  }
+  const food = evs.filter(e => e.type === 'food');
+  const grams = food.reduce((s, e) => s + (e.grams || 0), 0);
+  return { total, given, left, grams, food, evs };
+}
+
+function lastMeal() {
+  const f = S.events.filter(e => e.type === 'food' && !e.refused && (e.grams || 0) > 0);
+  return f.length ? f.reduce((a, b) => (a.ts > b.ts ? a : b)) : null;
+}
+
+/* ---------- отрисовка ---------- */
+function render() {
+  if (S.followToday && S.date !== todayStr()) S.date = todayStr();
+  const sy = $('#sync'); sy.textContent = S.sync.text; sy.className = S.sync.cls;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.tab));
+  renderDatebar();
+  const v = $('#view');
+  if (!S.medsLoaded || !S.eventsLoaded) { v.innerHTML = '<div class="loading">Загрузка…</div>'; return; }
+  v.innerHTML = { today: viewToday, history: viewHistory, meds: viewMeds, more: viewMore }[S.tab]();
+}
+
+function renderDatebar() {
+  const b = $('#datebar');
+  if (S.tab !== 'today') { b.innerHTML = ''; return; }
+  const isToday = S.date === todayStr();
+  b.innerHTML = `
+    <button data-act="day" data-n="-1" aria-label="Предыдущий день">‹</button>
+    <div class="d">${isToday ? 'Сегодня, ' : ''}${esc(longDate(S.date))}</div>
+    ${isToday ? '' : '<button class="today-btn" data-act="gotoday">Сегодня</button>'}
+    <button data-act="day" data-n="1" aria-label="Следующий день" ${isToday ? 'disabled style="opacity:.3"' : ''}>›</button>`;
+}
+
+function viewToday() {
+  const date = S.date, isToday = date === todayStr();
+  const c = countDay(date);
+  const plan = planFor(date);
+  let h = '';
+
+  // предупреждения
+  const lm = lastMeal();
+  if (isToday && lm && Date.now() - lm.ts > NO_FOOD_HOURS * 3600e3) {
+    const hrs = Math.floor((Date.now() - lm.ts) / 3600e3);
+    h += `<div class="alert bad"><b>Геральт не ел ${hrs} ч</b>Врач: при отказе от еды более ${NO_FOOD_HOURS} часов — обратиться в клинику.</div>`;
+  }
+  const breaths = c.evs.filter(e => e.type === 'breath');
+  if (breaths.some(e => e.value > BREATH_MAX))
+    h += `<div class="alert bad"><b>Дыхание выше ${BREATH_MAX} в минуту</b>Врач: если в покое больше ${BREATH_MAX} — подойти в клинику. При одышке — срочно.</div>`;
+
+  // сводка
+  const pct = c.total ? Math.round(c.given / c.total * 100) : 100;
+  const left = c.total - c.given;
+  h += `<div class="summary">
+    <div class="stat ${left === 0 ? 'done' : ''}">
+      <div class="n">${left === 0 ? '✓' : left}</div>
+      <div class="l">${left === 0 ? 'всё дано' : 'осталось дать'} · ${c.given} из ${c.total}</div>
+      <div class="bar"><i style="width:${pct}%"></i></div>
+    </div>
+    <button class="stat" data-act="food" data-slot="">
+      <div class="n">${c.grams} <small style="font-size:15px">г</small></div>
+      <div class="l">съел за день${lm && isToday ? ` · посл. в ${hm(lm.ts)}` : ''}</div>
+    </button>
+  </div>`;
+
+  // шаги по слотам
+  const now = Date.now();
+  for (const slot of ['morning', 'evening', 'day']) {
+    const items = plan[slot];
+    if (!items.length) continue;
+    const medsOnly = items.filter(m => m.kind !== 'meal');
+    const doneCnt = medsOnly.filter(m => doneInfo(m, slot, c.evs)).length;
+    h += `<div class="slot-title"><h2>${SLOTS[slot]}</h2><span>${doneCnt} из ${medsOnly.length}</span></div>`;
+
+    // подсказка ожидания: после последнего данного шага с интервалом
+    let waitHtml = '', nextIdx = -1;
+    const firstUndone = items.findIndex(m => !doneInfo(m, slot, c.evs));
+    if (firstUndone > 0) {
+      const prev = items[firstUndone - 1];
+      const pd = doneInfo(prev, slot, c.evs);
+      if (pd && prev.waitAfterMin) {
+        const until = pd.ts + prev.waitAfterMin * 60e3;
+        if (until > now) {
+          const mins = Math.ceil((until - now) / 60e3);
+          waitHtml = `<div class="wait">⏳ ${esc(items[firstUndone].name)} — в ${hm(until)} (через ${mins} мин)</div>`;
+        }
+      }
+    }
+    if (firstUndone >= 0 && isToday) nextIdx = firstUndone;
+
+    items.forEach((m, i) => {
+      if (i === nextIdx && waitHtml) h += waitHtml;
+      h += stepHtml(m, slot, doneInfo(m, slot, c.evs), i === nextIdx && !waitHtml);
+    });
+  }
+  if (!plan.morning.length && !plan.evening.length && !plan.day.length)
+    h += `<div class="card empty">На этот день назначений нет. Добавьте во вкладке «Лекарства».</div>`;
+
+  // еда
+  h += `<div class="card"><h3>Еда <button class="btn sm soft" data-act="food" data-slot="">+ Записать</button></h3>`;
+  const food = [...c.food].sort((a, b) => a.ts - b.ts);
+  h += food.length ? `<div class="rows">${food.map(e => `
+      <div class="row"><span class="t">${hm(e.ts)}</span>
+        <span class="m">${e.refused ? '<b style="color:var(--bad)">Отказался</b>' : `<b>${e.grams || 0} г</b>`} · ${esc(e.food || '')}
+          <small>${esc(FOOD_SLOTS[e.slot] || '')}${e.note ? ' · ' + esc(e.note) : ''} · ${esc(e.by || '')}</small></span>
+        <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
+    : '<div class="empty">Пока ничего не записано</div>';
+  h += `<div class="muted" style="margin-top:8px;font-size:14px">Итого: <b style="color:var(--text)">${c.grams} г</b></div></div>`;
+
+  // дыхание
+  h += `<div class="card"><h3>Дыхание в покое <button class="btn sm soft" data-act="breath">+ Записать</button></h3>
+    <div class="muted" style="font-size:13.5px;margin-bottom:6px">Считать, когда спит или лежит. Норма 17–22 в минуту.</div>`;
+  h += breaths.length ? `<div class="rows">${breaths.sort((a, b) => a.ts - b.ts).map(e => `
+      <div class="row"><span class="t">${hm(e.ts)}</span>
+        <span class="m"><b style="${e.value > BREATH_MAX ? 'color:var(--bad)' : ''}">${e.value}</b> / мин <small>${esc(e.by || '')}</small></span>
+        <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
+    : '<div class="empty">Сегодня не измеряли</div>';
+  h += `</div>`;
+
+  // заметки
+  const notes = c.evs.filter(e => e.type === 'note').sort((a, b) => a.ts - b.ts);
+  h += `<div class="card"><h3>Заметки <button class="btn sm soft" data-act="note">+ Добавить</button></h3>`;
+  h += notes.length ? `<div class="rows">${notes.map(e => `
+      <div class="row"><span class="t">${hm(e.ts)}</span>
+        <span class="m">${esc(e.text)}<small>${esc(e.by || '')}</small></span>
+        <button class="x" data-act="del-ev" data-id="${esc(e.id)}" aria-label="Удалить">✕</button></div>`).join('')}</div>`
+    : '<div class="empty">Стул, рвота, настроение, что-то необычное…</div>';
+  h += `</div>`;
+  return h;
+}
+
+function stepHtml(m, slot, d, isNext) {
+  const meal = m.kind === 'meal';
+  let cls = 'step' + (meal ? ' meal' : '') + (d ? ' done' : '') + (d && d.refused ? ' refused' : '') + (isNext ? ' next' : '');
+  let sub = [m.detail, meal && d ? '' : m.note].filter(Boolean).map(esc).join(' · ');
+  let who = '';
+  if (d) {
+    if (meal) who = d.refused ? `✕ ${hm(d.ts)} · отказался · ${esc(d.by)}` : `✓ ${hm(d.ts)} · ${d.grams} г · ${esc(d.by)}`;
+    else who = `✓ ${hm(d.ts)} · ${esc(d.by)}`;
+  }
+  return `<button class="${cls}" data-act="${meal ? 'food' : 'toggle'}" data-med="${esc(m.id)}" data-slot="${slot}">
+    <span class="chk"></span>
+    <span class="body"><span class="name">${esc(m.name)}</span>${m.dose ? `<span class="dose">${esc(m.dose)}</span>` : ''}
+      ${sub ? `<small>${sub}</small>` : ''}
+      ${who ? `<small class="who">${who}</small>` : ''}</span>
+  </button>`;
+}
+
+function viewHistory() {
+  const t = todayStr();
+  const dates = new Set(S.events.map(e => e.date));
+  let first = t;
+  for (const d of dates) if (d < first) first = d;
+  const n = Math.min(60, daysBetween(first, t));
+  let h = `<div class="card"><h3>Последние дни</h3>`;
+  for (let i = 0; i <= n; i++) {
+    const d = addDays(t, -i);
+    const c = countDay(d);
+    const br = c.evs.filter(e => e.type === 'breath').map(e => e.value);
+    const refused = c.food.some(e => e.refused);
+    const ringCls = c.total === 0 ? '' : c.given === c.total ? 'full' : 'part';
+    h += `<button class="hist row" data-act="openday" data-d="${d}" style="background:none;padding:10px 0;border-top:${i ? '1px solid var(--line)' : '0'}">
+      <span class="d"><b>${dm(d)}</b><small>${esc(parseYmd(d).toLocaleDateString('ru-RU', { weekday: 'short' }))}</small></span>
+      <span class="info">Еда: <b>${c.grams} г</b>${refused ? ' · <span style="color:var(--bad)">отказ</span>' : ''}
+        ${br.length ? `<br>Дыхание: <b>${br.join(', ')}</b>` : ''}
+        ${c.evs.some(e => e.type === 'note') ? '<br>📝 есть заметки' : ''}</span>
+      <span class="ring ${ringCls}">${c.total ? `${c.given}/${c.total}` : '—'}</span>
+    </button>`;
+  }
+  h += `</div><p class="muted" style="font-size:13px;text-align:center">Нажмите на день, чтобы открыть его и поправить отметки.</p>`;
+  return h;
+}
+
+function stockInfo(m) {
+  if (typeof m.stock !== 'number') return '';
+  const perDay = (m.amount || 0) * (m.slots || []).length;
+  const days = perDay > 0 ? Math.floor(m.stock / perDay + 1e-9) : null;
+  const needed = perDay > 0 && m.end ? Math.max(0, daysBetween(todayStr(), m.end) + 1) : null;
+  const low = needed != null && days != null && days < needed;
+  return `<span class="pill ${low ? 'low' : m.stock <= 0 ? 'low' : ''}">осталось ${fmtNum(m.stock)} ${esc(m.unit || '')}${days != null ? ` · на ${days} дн.` : ''}</span>
+    ${low ? `<div class="meta" style="color:var(--bad)">До конца курса не хватит ~${fmtNum(perDay * needed - m.stock)} ${esc(m.unit || '')} — докупить</div>` : ''}`;
+}
+
+function courseInfo(m) {
+  const t = todayStr();
+  if (!m.start || !m.end || m.end >= '2099') return '';
+  const total = daysBetween(m.start, m.end) + 1;
+  if (t < m.start) return `<span class="pill warn">начнётся ${dm(m.start)}</span>`;
+  if (t > m.end) return `<span class="pill">курс завершён</span>`;
+  return `<span class="pill on">день ${daysBetween(m.start, t) + 1} из ${total}</span>`;
+}
+
+function viewMeds() {
+  const t = todayStr();
+  const meds = sortMeds(S.meds);
+  const cur = meds.filter(m => m.active !== false && (!m.end || m.end >= t));
+  const old = meds.filter(m => !cur.includes(m));
+  const card = m => `<button class="card med" data-act="edit-med" data-id="${esc(m.id)}">
+      <div class="top"><span class="name">${esc(m.name)} ${m.dose ? `<span class="dose" style="font-size:14px;color:var(--accent)">${esc(m.dose)}</span>` : ''}</span>${courseInfo(m)}</div>
+      <div class="meta">${(m.slots || []).map(s => SLOTS[s]).join(', ')}${m.start ? ` · ${dm(m.start)}–${m.end >= '2099' ? '…' : dm(m.end)}` : ''}</div>
+      ${m.detail ? `<div class="meta">${esc(m.detail)}</div>` : ''}
+      ${m.kind === 'meal' ? '' : `<div style="margin-top:6px">${stockInfo(m) || '<span class="pill">остаток не ведётся</span>'}</div>`}
+    </button>`;
+  let h = `<button class="btn wide" data-act="new-med" style="margin-top:8px">+ Добавить лекарство</button>`;
+  h += cur.map(card).join('');
+  if (old.length) h += `<div class="slot-title"><h2>Завершённые</h2></div>` + old.map(card).join('');
+  h += `<p class="muted" style="font-size:13px;text-align:center">Укажите в лекарстве «сколько в упаковке» — и остаток будет уменьшаться сам при каждой отметке.</p>`;
+  return h;
+}
+
+function viewMore() {
+  const link = `${location.origin}${location.pathname}#join=${S.hh}`;
+  return `
+  <div class="card"><h3>Геральт</h3>
+    <div>Метис, кот · вес <b>5,84 кг</b></div>
+    <div class="muted" style="font-size:14px;margin-top:4px">ГКМП B1 — следить за дыханием 3 недели (с 26.11). Клиника СитиВет, Николая Рубцова 5, тел. 223-44-13.</div>
+  </div>
+  <div class="card"><h3>Когда срочно в клинику</h3>
+    <ul class="tips">
+      <li>Не ест больше ${NO_FOOD_HOURS} часов</li>
+      <li>Дыхание в покое больше ${BREATH_MAX} в минуту</li>
+      <li>Одышка, быстрая утомляемость — незамедлительно</li>
+      <li>Рвота или диарея</li>
+      <li>Ухудшение общего состояния</li>
+    </ul>
+    <div class="muted" style="font-size:14px">Повторный приём у Бичёва А.М. — через 2 недели после 05.12 (≈ 19.12). Контроль клыка 404 — каждые 6 месяцев.</div>
+  </div>
+  <div class="card"><h3>Вы</h3>
+    <div>Отмечаю как: <b>${esc(S.name)}</b></div>
+    <div class="btns"><button class="btn soft" data-act="rename">Изменить имя</button></div>
+  </div>
+  <div class="card"><h3>Второй телефон</h3>
+    ${api && api.mode === 'firebase'
+      ? `<div style="font-size:14.5px">Откройте эту ссылку на втором телефоне — он подключится к тем же данным:</div>
+         <div class="code" style="margin-top:8px">${esc(link)}</div>
+         <div class="btns"><button class="btn" data-act="share">Поделиться ссылкой</button></div>
+         <div class="muted" style="font-size:13px;margin-top:8px">Ссылка — как ключ: не пересылайте её посторонним.</div>`
+      : `<div class="alert warn" style="margin:0"><b>Локальный режим</b>Данные хранятся только на этом устройстве. Чтобы делить их между двумя телефонами, вставьте настройки Firebase в firebase-config.js (см. ИНСТРУКЦИЯ.md).</div>`}
+  </div>
+  <div class="card"><h3>Обновление</h3>
+    <div class="btns"><button class="btn soft" data-act="reload">Перезагрузить приложение</button></div>
+  </div>`;
+}
+
+/* ---------- шторки (формы) ---------- */
+function openSheet(html, onMount) {
+  const w = $('#sheet-wrap'), s = $('#sheet');
+  s.innerHTML = html; w.hidden = false;
+  onMount && onMount(s);
+}
+function closeSheet() { $('#sheet-wrap').hidden = true; $('#sheet').innerHTML = ''; }
+$('#sheet-wrap').addEventListener('click', e => { if (e.target.id === 'sheet-wrap') closeSheet(); });
+
+function guessFoodSlot() {
+  const h = new Date().getHours();
+  return h < 12 ? 'morning' : h >= 17 ? 'evening' : 'snack';
+}
+
+function foodSheet(slot) {
+  slot = slot || guessFoodSlot();
+  let food = localStorage.getItem('gk_lastfood') || FOODS[0];
+  let refused = false;
+  openSheet(`
+    <h2>Покормили Геральта</h2>
+    <div class="sub">${esc(longDate(S.date))}</div>
+    <label class="f">Когда</label>
+    <div class="chips" id="f-slot">${Object.entries(FOOD_SLOTS).map(([k, v]) => `<button class="chip ${k === slot ? 'on' : ''}" data-v="${k}">${v}</button>`).join('')}</div>
+    <label class="f">Что</label>
+    <div class="chips" id="f-food">${FOODS.map(f => `<button class="chip ${f === food ? 'on' : ''}" data-v="${esc(f)}">${esc(f)}</button>`).join('')}</div>
+    <label class="f">Сколько съел, грамм</label>
+    <div class="grams">
+      <button class="btn soft" data-d="-5">−5</button>
+      <input class="in" id="f-g" type="number" inputmode="numeric" min="0" value="" placeholder="0">
+      <button class="btn soft" data-d="5">+5</button>
+    </div>
+    <div class="chips" style="margin-top:8px">${[10, 20, 30, 40, 50, 85].map(g => `<button class="chip" data-g="${g}">${g} г</button>`).join('')}</div>
+    <label class="f">Заметка (необязательно)</label>
+    <input class="in" id="f-note" placeholder="например: ел неохотно">
+    <div class="btns">
+      <button class="btn danger" id="f-ref">Отказался есть</button>
+      <button class="btn" id="f-save">Сохранить</button>
+    </div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    const g = $('#f-g', s);
+    s.querySelectorAll('#f-slot .chip').forEach(b => b.onclick = () => { slot = b.dataset.v; s.querySelectorAll('#f-slot .chip').forEach(x => x.classList.toggle('on', x === b)); });
+    s.querySelectorAll('#f-food .chip').forEach(b => b.onclick = () => { food = b.dataset.v; s.querySelectorAll('#f-food .chip').forEach(x => x.classList.toggle('on', x === b)); });
+    s.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { g.value = Math.max(0, (Number(g.value) || 0) + Number(b.dataset.d)); });
+    s.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { g.value = b.dataset.g; });
+    const save = () => {
+      const grams = refused ? 0 : Math.round(Number(g.value) || 0);
+      if (!refused && grams <= 0) { toast('Укажите граммы или нажмите «Отказался есть»'); return; }
+      localStorage.setItem('gk_lastfood', food);
+      run(api.addEvent({ type: 'food', date: S.date, slot, grams, food, refused, note: $('#f-note', s).value.trim(), ts: eventTs(), by: S.name }));
+      closeSheet(); toast(refused ? 'Записано: отказался' : `Записано: ${grams} г`);
+    };
+    $('#f-save', s).onclick = save;
+    $('#f-ref', s).onclick = () => { refused = true; save(); };
+  });
+}
+
+// для прошлых дней ставим время «на тот день», для сегодня — сейчас
+function eventTs() {
+  if (S.date === todayStr()) return Date.now();
+  const d = parseYmd(S.date), n = new Date();
+  d.setHours(n.getHours(), n.getMinutes());
+  return d.getTime();
+}
+
+function breathSheet() {
+  openSheet(`
+    <h2>Частота дыхания</h2>
+    <div class="sub">Посчитайте вдохи за 30 секунд и умножьте на 2 — или считайте целую минуту. Норма 17–22.</div>
+    <label class="f">Вдохов в минуту</label>
+    <input class="in" id="b-v" type="number" inputmode="numeric" min="1" max="120" style="font-size:24px;text-align:center;font-weight:700">
+    <div class="btns"><button class="btn" id="b-save">Сохранить</button></div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    const i = $('#b-v', s); i.focus();
+    $('#b-save', s).onclick = () => {
+      const v = Math.round(Number(i.value));
+      if (!v) return toast('Введите число');
+      run(api.addEvent({ type: 'breath', date: S.date, value: v, ts: eventTs(), by: S.name }));
+      closeSheet();
+      toast(v > BREATH_MAX ? `⚠️ ${v} — выше нормы!` : `Записано: ${v}`);
+    };
+  });
+}
+
+function noteSheet() {
+  openSheet(`
+    <h2>Заметка</h2>
+    <textarea class="in" id="n-t" rows="4" placeholder="Что произошло?"></textarea>
+    <div class="btns"><button class="btn" id="n-save">Сохранить</button></div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    const t = $('#n-t', s); t.focus();
+    $('#n-save', s).onclick = () => {
+      const v = t.value.trim(); if (!v) return;
+      run(api.addEvent({ type: 'note', date: S.date, text: v, ts: eventTs(), by: S.name }));
+      closeSheet();
+    };
+  });
+}
+
+function toggleDose(medId, slot) {
+  const m = medById(medId); if (!m) return;
+  const evs = eventsOn(S.date);
+  const d = doneInfo(m, slot, evs);
+  if (!d) {
+    const tracked = typeof m.stock === 'number' && m.amount > 0;
+    const stockDelta = tracked ? m.amount : 0;
+    run(api.setEvent(doseId(S.date, m.id, slot), {
+      type: 'dose', date: S.date, medId: m.id, slot, name: m.name, dose: m.dose || '', ts: eventTs(), by: S.name, stockDelta,
+    }));
+    if (tracked) run(api.adjustStock(m.id, -stockDelta));
+    if (navigator.vibrate) navigator.vibrate(15);
+    return;
+  }
+  openSheet(`
+    <h2>${esc(m.name)}</h2>
+    <div class="sub">${SLOTS[slot]} · ${esc(m.dose || '')}</div>
+    <div class="alert info" style="margin:0">Дал(а) <b style="display:inline">${esc(d.by)}</b> в ${hm(d.ts)}</div>
+    <div class="btns"><button class="btn danger" id="u-undo">Отменить отметку</button></div>
+    <button class="btn ghost wide" data-close>Закрыть</button>`, s => {
+    $('#u-undo', s).onclick = () => {
+      run(api.deleteEvent(d.id));
+      const med = medById(m.id);
+      if (d.stockDelta && med && typeof med.stock === 'number') run(api.adjustStock(m.id, d.stockDelta));
+      closeSheet();
+    };
+  });
+}
+
+function medSheet(id) {
+  const m = id ? { ...medById(id) } : { id: '', name: '', detail: '', dose: '', amount: null, unit: 'таб', slots: ['morning', 'evening'], order: 45, start: todayStr(), end: addDays(todayStr(), 4), note: '', stock: null, waitAfterMin: null };
+  const meal = m.kind === 'meal';
+  const amtStr = m.amount == null ? '' : (() => {
+    for (const den of [2, 3, 4, 6, 8]) { const num = Math.round(m.amount * den); if (Math.abs(num / den - m.amount) < 1e-6 && num < den) return `${num}/${den}`; }
+    return fmtNum(m.amount);
+  })();
+  openSheet(`
+    <h2>${id ? 'Изменить' : 'Новое лекарство'}</h2>
+    <label class="f">Название</label>
+    <input class="in" id="m-name" value="${esc(m.name)}" placeholder="например, Амклав">
+    <label class="f">Описание</label>
+    <input class="in" id="m-detail" value="${esc(m.detail || '')}" placeholder="дозировка в таблетке, для чего">
+    ${meal ? '' : `
+    <div class="grid2">
+      <div><label class="f">Доза за раз</label><input class="in" id="m-amount" value="${esc(amtStr)}" placeholder="1/4" inputmode="decimal"></div>
+      <div><label class="f">Ед.</label>
+        <select class="in" id="m-unit">${['таб', 'мл', 'пак', 'капл', 'раз', ''].map(u => `<option ${u === (m.unit || '') ? 'selected' : ''} value="${u}">${u || '—'}</option>`).join('')}</select></div>
+    </div>
+    <label class="f">Как показывать дозу (если не число)</label>
+    <input class="in" id="m-dose" value="${esc(m.dose || '')}" placeholder="например: по весу">`}
+    <label class="f">Когда</label>
+    <div class="chips" id="m-slots">${Object.entries(SLOTS).map(([k, v]) => `<button class="chip ${(m.slots || []).includes(k) ? 'on' : ''}" data-v="${k}">${v}</button>`).join('')}</div>
+    <div class="grid2">
+      <div><label class="f">С</label><input class="in" id="m-start" type="date" value="${esc(m.start || '')}"></div>
+      <div><label class="f">По (включительно)</label><input class="in" id="m-end" type="date" value="${esc(m.end && m.end < '2099' ? m.end : '')}"></div>
+    </div>
+    <label class="f">Подсказка</label>
+    <input class="in" id="m-note" value="${esc(m.note || '')}" placeholder="например: строго после еды">
+    <div class="grid2">
+      <div><label class="f">Порядок в списке</label><input class="in" id="m-order" type="number" inputmode="numeric" value="${esc(m.order ?? 50)}"></div>
+      <div><label class="f">Пауза до след. шага, мин</label><input class="in" id="m-wait" type="number" inputmode="numeric" value="${esc(m.waitAfterMin ?? '')}" placeholder="—"></div>
+    </div>
+    ${meal ? '' : `
+    <label class="f">Сколько осталось в упаковке (${esc(m.unit || 'таб')})</label>
+    <input class="in" id="m-stock" inputmode="decimal" value="${typeof m.stock === 'number' ? esc(fmtNum(m.stock)) : ''}" placeholder="пусто — не считать остаток">`}
+    <div class="btns">
+      ${id && !meal ? '<button class="btn danger" id="m-del">Удалить</button>' : ''}
+      <button class="btn" id="m-save">Сохранить</button>
+    </div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    s.querySelectorAll('#m-slots .chip').forEach(b => b.onclick = () => b.classList.toggle('on'));
+    $('#m-save', s).onclick = () => {
+      const name = $('#m-name', s).value.trim();
+      if (!name) return toast('Введите название');
+      const slots = [...s.querySelectorAll('#m-slots .chip.on')].map(b => b.dataset.v);
+      if (!slots.length) return toast('Выберите, когда давать');
+      const out = { ...m, name, detail: $('#m-detail', s).value.trim(), slots,
+        start: $('#m-start', s).value || todayStr(), end: $('#m-end', s).value || '2099-12-31',
+        note: $('#m-note', s).value.trim(), order: Number($('#m-order', s).value) || 0,
+        waitAfterMin: Number($('#m-wait', s).value) || null };
+      if (!meal) {
+        out.amount = parseAmount($('#m-amount', s).value);
+        out.unit = $('#m-unit', s).value;
+        const doseTxt = $('#m-dose', s).value.trim();
+        const autoTxt = amtStr && m.dose === `${amtStr} ${m.unit}`.trim();
+        const rawAmt = $('#m-amount', s).value.trim();
+        out.dose = doseTxt && !autoTxt ? doseTxt : (rawAmt ? `${rawAmt} ${out.unit}`.trim() : doseTxt);
+        out.stock = parseAmount($('#m-stock', s).value);
+      }
+      if (!out.id) out.id = 'm' + Date.now().toString(36);
+      run(api.saveMed(out)); closeSheet(); toast('Сохранено');
+    };
+    const del = $('#m-del', s);
+    if (del) del.onclick = () => {
+      if (!confirm(`Удалить «${m.name}»? Отметки в истории останутся.`)) return;
+      run(api.deleteMed(m.id)); closeSheet();
+    };
+  });
+}
+
+function nameSheet() {
+  openSheet(`
+    <h2>Как вас зовут?</h2>
+    <div class="sub">Это имя будет видно рядом с отметками.</div>
+    <input class="in" id="nm" value="${esc(S.name)}">
+    <div class="btns"><button class="btn" id="nm-save">Сохранить</button></div>
+    <button class="btn ghost wide" data-close>Отмена</button>`, s => {
+    $('#nm-save', s).onclick = () => {
+      const v = $('#nm', s).value.trim(); if (!v) return;
+      S.name = v; localStorage.setItem('gk_name', v); closeSheet(); render();
+    };
+  });
+}
+
+/* ---------- события интерфейса ---------- */
+document.addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) return closeSheet();
+  const tab = e.target.closest('#tabs button');
+  if (tab) { S.tab = tab.dataset.tab; render(); scrollTo(0, 0); return; }
+  const a = e.target.closest('[data-act]');
+  if (!a || !api) return;
+  const { act } = a.dataset;
+  if (act === 'day') {
+    const nd = addDays(S.date, Number(a.dataset.n));
+    if (nd > todayStr()) return;
+    S.date = nd; S.followToday = nd === todayStr(); render();
+  } else if (act === 'gotoday') { S.date = todayStr(); S.followToday = true; render(); }
+  else if (act === 'toggle') toggleDose(a.dataset.med, a.dataset.slot);
+  else if (act === 'food') foodSheet(a.dataset.slot);
+  else if (act === 'breath') breathSheet();
+  else if (act === 'note') noteSheet();
+  else if (act === 'del-ev') { if (confirm('Удалить запись?')) run(api.deleteEvent(a.dataset.id)); }
+  else if (act === 'openday') { S.date = a.dataset.d; S.followToday = S.date === todayStr(); S.tab = 'today'; render(); scrollTo(0, 0); }
+  else if (act === 'edit-med') medSheet(a.dataset.id);
+  else if (act === 'new-med') medSheet(null);
+  else if (act === 'rename') nameSheet();
+  else if (act === 'reload') location.reload();
+  else if (act === 'share') {
+    const url = `${location.origin}${location.pathname}#join=${S.hh}`;
+    if (navigator.share) navigator.share({ title: 'Геральт — лекарства', text: 'Открой, чтобы вместе отмечать таблетки Геральта', url }).catch(() => {});
+    else navigator.clipboard.writeText(url).then(() => toast('Ссылка скопирована'));
+  }
+});
+
+/* ---------- первый запуск ---------- */
+function showSetup(joinKey) {
+  $('#datebar').innerHTML = '';
+  $('#tabs').style.display = 'none';
+  $('#sync').textContent = '';
+  $('#view').innerHTML = `
+  <div class="setup">
+    <h1>Привет! 🐾</h1>
+    <p>Здесь вы вдвоём отмечаете, какие лекарства Геральт уже получил, сколько осталось дать и сколько он съел.</p>
+    <label class="f">Как вас зовут?</label>
+    <input class="in" id="s-name" value="${esc(S.name)}" placeholder="например, Андрей">
+    ${joinKey ? `
+      <div class="alert info"><b>Вас пригласили</b>Вы подключитесь к общим данным Геральта.</div>
+      <button class="btn wide" id="s-join">Подключиться</button>` : `
+      <div class="btns" style="flex-direction:column">
+        <button class="btn wide" id="s-new">Начать — я первый</button>
+        <button class="btn soft wide" id="s-code">У меня есть ссылка или код</button>
+      </div>
+      <div id="s-codebox" hidden>
+        <label class="f">Вставьте ссылку или код со второго телефона</label>
+        <input class="in" id="s-key" placeholder="https://…#join=…">
+        <div class="btns"><button class="btn" id="s-join2">Подключиться</button></div>
+      </div>`}
+    ${firebaseConfig ? '' : '<p style="font-size:13px">⚠️ Firebase ещё не настроен — данные будут храниться только на этом телефоне.</p>'}
+  </div>`;
+  const getName = () => { const n = $('#s-name').value.trim(); if (!n) { toast('Введите имя'); return null; } return n; };
+  const finish = async (hh, seed) => {
+    const n = getName(); if (!n) return;
+    S.name = n; S.hh = hh;
+    localStorage.setItem('gk_name', n); localStorage.setItem('gk_hh', hh);
+    $('#tabs').style.display = '';
+    await start(seed);
+  };
+  if (joinKey) $('#s-join').onclick = () => finish(joinKey, false);
+  else {
+    $('#s-new').onclick = () => finish(randomKey(), true);
+    $('#s-code').onclick = () => { $('#s-codebox').hidden = false; $('#s-key').focus(); };
+    $('#s-join2').onclick = () => {
+      const v = $('#s-key').value.trim();
+      const k = (v.match(/join=([A-Za-z0-9_-]{16,})/) || v.match(/^([A-Za-z0-9_-]{16,})$/) || [])[1];
+      if (!k) return toast('Не похоже на ссылку или код');
+      finish(k, false);
+    };
+  }
+}
+
+async function start(seed) {
+  $('#view').innerHTML = '<div class="loading">Подключение…</div>';
+  try {
+    api = firebaseConfig ? await firebaseBackend(firebaseConfig, S.hh) : localBackend(S.hh);
+  } catch (e) {
+    console.error(e);
+    $('#view').innerHTML = `<div class="alert bad"><b>Не удалось подключиться</b>${esc(e.code || e.message)}<br>Проверьте интернет и настройки Firebase.</div>
+      <button class="btn wide" data-act-reload onclick="location.reload()">Попробовать снова</button>`;
+    S.sync = { cls: 'err', text: 'нет связи' }; $('#sync').textContent = S.sync.text; $('#sync').className = 'err';
+    return;
+  }
+  if (seed) for (const m of DEFAULT_MEDS) run(api.saveMed(m));
+
+  let mMeta = {}, eMeta = {};
+  const updSync = () => {
+    if (api.mode === 'local') S.sync = { cls: 'local', text: 'только на этом телефоне' };
+    else if (mMeta.hasPendingWrites || eMeta.hasPendingWrites) S.sync = { cls: 'pending', text: 'ждёт отправки…' };
+    else if (eMeta.fromCache) S.sync = { cls: 'pending', text: 'нет сети — данные сохранены' };
+    else S.sync = { cls: 'ok', text: 'синхронизировано' };
+  };
+  const onErr = e => { console.error(e); S.sync = { cls: 'err', text: 'ошибка: ' + (e.code || e.message) }; render(); };
+  api.watchMeds((list, meta) => { S.meds = list; S.medsLoaded = true; mMeta = meta || {}; updSync(); render(); }, onErr);
+  api.watchEvents(addDays(todayStr(), -60), (list, meta) => { S.events = list; S.eventsLoaded = true; eMeta = meta || {}; updSync(); render(); }, onErr);
+  setInterval(() => { if ($('#sheet-wrap').hidden) render(); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#sheet-wrap').hidden) render(); });
+}
+
+function boot() {
+  const m = location.hash.match(/join=([A-Za-z0-9_-]{16,})/);
+  if (m) history.replaceState(null, '', location.pathname);
+  if (m && m[1] !== S.hh) return showSetup(m[1]);
+  if (!S.hh || !S.name) return showSetup(null);
+  start(false);
+}
+
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+boot();
